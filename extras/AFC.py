@@ -54,7 +54,7 @@ try:
 except: raise error(ERROR_STR.format(import_lib="AFC_functions", trace=traceback.format_exc()))
 
 try: from extras.AFC_utils import (add_filament_switch, AFC_moonraker, AFC_PrintFileMetaData,
-                                  get_led_color)
+                                  get_led_color, AFC_trace)
 except: raise error(ERROR_STR.format(import_lib="AFC_utils", trace=traceback.format_exc()))
 
 try: from extras.AFC_stats import AFCStats
@@ -198,6 +198,9 @@ class afc:
         self.common_density_values  = list(self.common_density_values)
         self.test_extrude_amt       = config.get('test_extrude_amt', 10)
         self.temp_wait_tolerance    = config.getfloat("temp_wait_tolerance", 5.0)         # Temperature tolerance in degrees Celsius for wait commands like M109
+        self.trace_toolchange       = config.getboolean("trace_toolchange", False)
+        self.trace_stall_time       = config.getfloat("trace_stall_time", 0.1, minval=0.)
+        self.trace: Optional[AFC_trace] = None
 
         self.disable_weight_check   = config.getboolean("disable_weight_check", False) # Set to True to disable weight check when loading filament into lane/toolhead
         self.disable_ooze_check     = config.getboolean("disable_ooze_check", True) # Disable ooze check for lanes being on the same extruder in M104/M109 commands
@@ -567,6 +570,10 @@ class afc:
         )
 
         self.units = sorted_units
+
+        if getattr(self, "trace_toolchange", False):
+            self.trace = AFC_trace(self.printer, self.trace_stall_time)
+            self.trace.install()
 
     def _rename_macros(self):
         self.function._rename(self.BASE_M104, self.RENAMED_M104, self.cmd_AFC_M104, self.cmd_AFC_M104_help)

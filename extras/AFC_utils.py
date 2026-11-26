@@ -11,11 +11,19 @@ from __future__ import annotations
 import traceback
 import json
 import inspect
+import functools
+import logging
+import os
 import re
+import sys
 import threading
+import types
 import chelper
 
+import greenlet
+
 from datetime import datetime
+from enum import Enum
 from queue import Queue
 from urllib.request import (
     Request,
@@ -24,6 +32,8 @@ from urllib.request import (
 from urllib.parse import (
     urlencode,
     urljoin,
+    urlsplit,
+    parse_qs,
     quote
 )
 
@@ -31,7 +41,7 @@ from urllib.error import (
     HTTPError
 )
 
-from typing import TYPE_CHECKING, Optional, Callable, List, Any, Union, Literal
+from typing import TYPE_CHECKING, Optional, Callable, List, Any, Union, Literal, Tuple
 
 if TYPE_CHECKING:
     from extras.AFC_logger import AFC_logger
@@ -1216,3 +1226,330 @@ class AFC_PrintFileMetaData:
         """
         self._filename = ""
         self._metadata = {}
+
+
+def _trace_self_name(args: tuple) -> str:
+    name = getattr(args[0], "name", None) if args else None
+    return f"[{name}]" if isinstance(name, str) else ""
+
+def _trace_cmd(args: tuple) -> str:
+    try:
+        return f"[{args[1].get_commandline()}]"
+    except Exception:
+        return _trace_self_name(args)
+
+def _trace_script(args: tuple) -> str:
+    if not args or not isinstance(args[0], str):
+        return ""
+    lines = args[0].strip().splitlines()
+    return f"[{lines[0][:80]}]" if lines else ""
+
+def _trace_http(args: tuple) -> str:
+    req = args[1] if len(args) > 1 else None
+    if isinstance(req, str):
+        parts = urlsplit(req)
+        return f"[GET {parts.path}?{parts.query}]"
+    if not isinstance(req, Request):
+        return ""
+    key = ""
+    data = req.data
+    if isinstance(data, bytes):
+        try:
+            if data[:1] == b"{":
+                key = json.loads(data).get("key", "")
+            else:
+                key = parse_qs(data.decode()).get("key", [""])[0]
+        except Exception:
+            pass
+    return f"[{req.get_method()} {urlsplit(req.full_url).path} {key}]"
+
+def _trace_db_key(args: tuple) -> str:
+    return f"[{args[1]}.{args[2]}]" if len(args) > 2 else ""
+
+def _trace_stat(args: tuple) -> str:
+    obj = args[0]
+    return f"[{getattr(obj, 'parent_name', '')}.{getattr(obj, 'name', '')}]"
+
+class AFC_trace:
+    ROOTS = ("CHANGE_TOOL", "TOOL_LOAD", "TOOL_UNLOAD",
+             "cmd_CHANGE_TOOL", "cmd_TOOL_LOAD", "cmd_TOOL_UNLOAD")
+    ALWAYS = ("AFC_moonraker._get_results", "AFC_moonraker.remove_database_entry")
+    DETAILS = {
+        "AFC_moonraker._get_results": _trace_http,
+        "AFC_moonraker.remove_database_entry": _trace_db_key,
+        "AFCStats_var.update_database": _trace_stat,
+    }
+    SKIP_MODULES = ("AFC_logger",)
+    SKIP_CLASSES = ("AFC_trace",)
+    SKIP_METHODS = ("get_status",)
+    SPAN_MIN = 0.02
+    CALL_MIN = 0.001
+    EVENT_MIN = 0.001
+
+    def __init__(self, printer: Printer, stall_time: float = 0.1):
+        self.printer = printer
+        self.reactor = printer.get_reactor()
+        self.stall_time = stall_time
+        self.toolhead: Any = None
+        self.sdcard: Any = None
+        self._orig_pause: Optional[Callable] = None
+        self.glet: Any = None
+        self.post = False
+        self.stack: List[str] = []
+        self.calls: List[Tuple[float, float, int, str, float, int]] = []
+        self.spans: List[Tuple[float, float, str, str, str, List[str], bool]] = []
+        self.roots: List[Tuple[str, float, float, str, str]] = []
+        self.root_end = 0.
+        self.paused = 0.
+        self.yields = 0
+        self.span_t = 0.
+        self.span_site = ""
+        self.max_span = 0.
+        self.resume_g: Any = None
+        self.resume_t = 0.
+
+    def install(self) -> None:
+        if self._orig_pause is not None:
+            return
+        self.toolhead = self.printer.lookup_object("toolhead")
+        self.sdcard = self.printer.lookup_object("virtual_sdcard", None)
+        self._orig_pause = self.reactor.pause
+        self.reactor.pause = self._pause
+        self.wrap_modules()
+        gcode = self.printer.lookup_object("gcode")
+        self.wrap_method(gcode, "run_script_from_command", "gcode.run_script", _trace_script)
+        self.wrap_method(self.toolhead, "wait_moves", "toolhead.wait_moves")
+        self.wrap_method(self.toolhead, "dwell", "toolhead.dwell")
+        self._log(f"installed stall_time={self.stall_time * 1000:.0f}ms")
+
+    def wrap_modules(self) -> None:
+        for modname, mod in list(sys.modules.items()):
+            base = modname.rsplit(".", 1)[-1]
+            if (mod is None
+                or not base.startswith("AFC")
+                or base in self.SKIP_MODULES):
+                continue
+            for cls in list(vars(mod).values()):
+                if (isinstance(cls, type)
+                    and cls.__module__ == modname
+                    and not issubclass(cls, Enum)
+                    and cls.__name__ not in self.SKIP_CLASSES):
+                    self.wrap_class(cls)
+
+    def wrap_class(self, cls: type) -> None:
+        for name, func in list(vars(cls).items()):
+            if (not isinstance(func, types.FunctionType)
+                or name.startswith("__")
+                or name in self.SKIP_METHODS
+                or getattr(func, "_afc_trace", False)):
+                continue
+            label = f"{cls.__name__}.{name}"
+            detail = self.DETAILS.get(label)
+            if detail is None:
+                detail = _trace_cmd if name.startswith("cmd_") else _trace_self_name
+            setattr(cls, name, self._make_wrapper(func, label, detail,
+                                                  name in self.ROOTS, label in self.ALWAYS))
+
+    def wrap_method(self, obj: Any, name: str, label: str,
+                    detail: Optional[Callable] = None) -> None:
+        func = getattr(obj, name, None)
+        if func is None or getattr(func, "_afc_trace", False):
+            return
+        setattr(obj, name, self._make_wrapper(func, label, detail, False, False))
+
+    def _make_wrapper(self, func: Callable, label: str, detail: Optional[Callable],
+                      is_root: bool, always: bool) -> Callable:
+        tracer = self
+
+        @functools.wraps(func)
+        def wrapper(*args, **kwargs):
+            glet = tracer.glet
+            if glet is None:
+                if is_root:
+                    tracer._start()
+                elif always:
+                    return tracer._call_untraced(func, label, detail, args, kwargs)
+                else:
+                    return func(*args, **kwargs)
+            elif greenlet.getcurrent() is not glet:
+                if always:
+                    return tracer._call_untraced(func, label, detail, args, kwargs)
+                return func(*args, **kwargs)
+            return tracer._call(func, label, detail, args, kwargs)
+
+        setattr(wrapper, "_afc_trace", True)
+        return wrapper
+
+    def _text(self, label: str, detail: Optional[Callable], args: tuple) -> str:
+        if detail is None:
+            return label
+        try:
+            return label + detail(args)
+        except Exception:
+            return label
+
+    def _start(self) -> None:
+        now = self.reactor.monotonic()
+        g = greenlet.getcurrent()
+        self.glet = g
+        self.post = False
+        self.stack = []
+        self.calls = []
+        self.spans = []
+        self.roots = []
+        self.max_span = 0.
+        if self.resume_g is g:
+            self.span_t = self.resume_t
+            self.span_site = "before trace"
+        else:
+            self.span_t = now
+            self.span_site = "trace start"
+
+    def _call(self, func: Callable, label: str, detail: Optional[Callable],
+              args: tuple, kwargs: dict) -> Any:
+        mono = self.reactor.monotonic
+        text = self._text(label, detail, args)
+        depth = len(self.stack)
+        t0 = mono()
+        if depth == 0:
+            self.post = False
+            self.roots.append((text, t0, 0., f"{self._sd_pos()}", self._th_state(t0)))
+        p0 = self.paused
+        y0 = self.yields
+        self.stack.append(text)
+        try:
+            return func(*args, **kwargs)
+        finally:
+            del self.stack[depth:]
+            t1 = mono()
+            run = (t1 - t0) - (self.paused - p0)
+            if t1 - t0 >= self.CALL_MIN:
+                self.calls.append((t0, t1, depth, text, run, self.yields - y0))
+            if depth == 0:
+                name, start, _, sd_start, th_start = self.roots[-1]
+                self.roots[-1] = (name, start, t1, f"{sd_start}->{self._sd_pos()}",
+                                  f"{th_start} -> {self._th_state(t1)}")
+                self.root_end = t1
+                self.post = True
+
+    def _call_untraced(self, func: Callable, label: str, detail: Optional[Callable],
+                       args: tuple, kwargs: dict) -> Any:
+        t0 = self.reactor.monotonic()
+        try:
+            return func(*args, **kwargs)
+        finally:
+            t1 = self.reactor.monotonic()
+            if t1 - t0 >= self.stall_time:
+                self._log(f"{t1:.3f} HTTP {self._text(label, detail, args)}"
+                          f" {(t1 - t0) * 1000:.1f}ms from [{self._site()}]")
+
+    def _pause(self, waketime: float) -> float:
+        g = greenlet.getcurrent()
+        traced = g is self.glet
+        start = 0.
+        site = ""
+        if traced:
+            start = self.reactor.monotonic()
+            site = self._site()
+            self._end_span(start, site)
+        res = self._orig_pause(waketime)
+        now = self.reactor.monotonic()
+        self.resume_g = g
+        self.resume_t = now
+        if traced and g is self.glet:
+            self.paused += now - start
+            self.yields += 1
+            self.span_t = now
+            self.span_site = site
+        return res
+
+    def _end_span(self, now: float, site: str) -> None:
+        span = now - self.span_t
+        if span >= self.SPAN_MIN:
+            self.spans.append((self.span_t, now, self.span_site, site,
+                               self._th_state(now), list(self.stack), self.post))
+        self.max_span = max(self.max_span, span)
+        if not self.post:
+            return
+        if self.max_span >= self.stall_time:
+            record = (self.calls, self.spans, self.roots, self.root_end, self.max_span)
+            threading.Thread(target=self._dump, args=record, daemon=True).start()
+        self.glet = None
+        self.post = False
+        self.calls = []
+        self.spans = []
+        self.roots = []
+
+    def _dump(self, calls: list, spans: list, roots: list, root_end: float,
+              max_span: float) -> None:
+        lines = []
+        first = roots[0][1] if roots else 0.
+        lines.append(f"==== stall {max_span * 1000:.1f}ms")
+        for name, start, end, sd_pos, th in roots:
+            lines.append(f"root {name} {start:.3f}-{end:.3f} sd_pos={sd_pos} {th}")
+        calls = sorted(calls, key=lambda c: (c[0], c[2]))
+        lines.append("calls: start +offset name total run yields")
+        for t0, t1, depth, text, run, yields in calls:
+            lines.append(f"{t0:.3f} +{t0 - first:8.3f} {'  ' * depth}{text}"
+                         f" total={(t1 - t0) * 1000:.1f}ms run={run * 1000:.1f}ms y={yields}")
+        lines.append(f"spans over {self.SPAN_MIN * 1000:.0f}ms:")
+        for begin, end, begin_site, end_site, th, stack, post in spans:
+            span = end - begin
+            lines.append(f"SPAN {end:.3f} busy={span * 1000:.1f}ms from {begin:.3f}"
+                         f" [{begin_site}] to [{end_site}] {th}")
+            if stack:
+                lines.append(f"    open: {' > '.join(stack)}")
+            intervals = []
+            for t0, t1, depth, text, _, _ in calls:
+                if t1 <= begin or t0 >= end:
+                    continue
+                start = max(t0, begin)
+                stop = min(t1, end)
+                intervals.append((start, stop))
+                if stop - start >= self.EVENT_MIN:
+                    tail = " tail" if t0 < begin else ""
+                    lines.append(f"    {'  ' * depth}{text} {(stop - start) * 1000:.1f}ms"
+                                 f" @+{(start - begin) * 1000:.0f}{tail}")
+            covered = 0.
+            last = begin
+            for start, stop in sorted(intervals):
+                if stop > last:
+                    covered += stop - max(start, last)
+                    last = stop
+            lines.append(f"    covered={covered * 1000:.1f}ms"
+                         f" uncovered={(span - covered) * 1000:.1f}ms")
+            if post:
+                lines.append(f"    after root returned {(end - root_end) * 1000:.1f}ms")
+        lines.append("==== end")
+        for line in lines:
+            self._log(line)
+
+    def _site(self) -> str:
+        parts: List[str] = []
+        f = sys._getframe(1)
+        while f is not None and len(parts) < 5:
+            code = f.f_code
+            if code.co_filename == __file__ and code.co_name in (
+                    "wrapper", "_call", "_call_untraced", "_pause", "_site"):
+                f = f.f_back
+                continue
+            mod = os.path.basename(code.co_filename).rsplit(".", 1)[0]
+            parts.append(f"{mod}.{code.co_name}")
+            f = f.f_back
+        return "<".join(parts)
+
+    def _th_state(self, now: float) -> str:
+        th = self.toolhead
+        try:
+            est = th.mcu.estimated_print_time(now)
+            return (f"buf={th.print_time - est:.3f} q={len(th.lookahead.queue)}"
+                    f" state={th.special_queuing_state or 'main'}")
+        except Exception:
+            return ""
+
+    def _sd_pos(self) -> Any:
+        return getattr(self.sdcard, "file_position", None)
+
+    @staticmethod
+    def _log(msg: str) -> None:
+        logging.info(f"AFC_TRACE {msg}")
